@@ -1,0 +1,1759 @@
+#!/bin/bash
+
+# On the live ISO, .automated_script.sh exports OMARCHY_PATH and the package
+# targets before running us. The defaults keep bin/omarchy-iso-configurator
+# dry runs working outside the ISO.
+OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+OMARCHY_RUNTIME_PACKAGE="${OMARCHY_RUNTIME_PACKAGE:-omarchy}"
+OMARCHY_SETTINGS_PACKAGE="${OMARCHY_SETTINGS_PACKAGE:-omarchy-settings}"
+
+LOGO_PATH="$OMARCHY_PATH/logo.txt"
+
+# The setup form — keyboard, timezone, and account questions, the hostname made
+# from the account and the machine, and the rules the answers are checked
+# against — shared verbatim with the first-boot owner setup that finishes a
+# deferred install. build-iso.sh vendors it out of
+# the runtime package this ISO bundles, so the two can never offer different
+# layouts or accept different usernames. On the ISO that vendored copy is what
+# loads; a dry run outside the ISO falls back to the omarchy checkout
+# bin/omarchy-iso-configurator already points OMARCHY_PATH at.
+SETUP_FORM="${SETUP_FORM:-/usr/share/omarchy-iso/setup-form.sh}"
+[[ -r $SETUP_FORM ]] || SETUP_FORM="$OMARCHY_PATH/install/provisioning/setup-form.sh"
+if [[ ! -r $SETUP_FORM ]]; then
+  echo "ERROR: shared setup form not found at $SETUP_FORM" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090 # vendored from the Omarchy runtime package
+source "$SETUP_FORM"
+
+# Partition creation helpers, shared with test/partition-numbering-test.sh so
+# the numbering logic can be exercised without a real disk.
+DISK_PARTITIONING="${DISK_PARTITIONING:-/usr/share/omarchy-iso/disk-partitioning.sh}"
+[[ -r $DISK_PARTITIONING ]] ||
+  DISK_PARTITIONING="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/omarchy-iso/disk-partitioning.sh"
+if [[ ! -r $DISK_PARTITIONING ]]; then
+  echo "ERROR: disk partitioning helpers not found at $DISK_PARTITIONING" >&2
+  exit 1
+fi
+# shellcheck source=SCRIPTDIR/../usr/share/omarchy-iso/disk-partitioning.sh
+source "$DISK_PARTITIONING"
+
+# Installer strings in the language picked on the first screen; t <key> [args].
+INSTALLER_I18N="${INSTALLER_I18N:-/usr/share/omarchy-iso/i18n.sh}"
+[[ -r $INSTALLER_I18N ]] ||
+  INSTALLER_I18N="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/omarchy-iso/i18n.sh"
+if [[ ! -r $INSTALLER_I18N ]]; then
+  echo "ERROR: installer strings not found at $INSTALLER_I18N" >&2
+  exit 1
+fi
+# shellcheck source=SCRIPTDIR/../usr/share/omarchy-iso/i18n.sh
+source "$INSTALLER_I18N"
+i18n_load en
+
+# Count UTF-8 codepoints in every locale: under C locale awk's length counts
+# bytes, which triples box-drawing glyphs and clamps left padding to zero.
+LOGO_WIDTH=$(LC_ALL=C awk '{ gsub(/[\200-\277]/, ""); if (length > max) max = length } END { print max+0 }' "$LOGO_PATH")
+
+export GUM_CONFIRM_PROMPT_FOREGROUND="6"
+export GUM_CONFIRM_SELECTED_FOREGROUND="0"
+export GUM_CONFIRM_SELECTED_BACKGROUND="2"
+export GUM_CONFIRM_UNSELECTED_FOREGROUND="7"
+export GUM_CONFIRM_UNSELECTED_BACKGROUND="0"
+
+# The console can grow after boot (the framebuffer settles late, especially in
+# VMs), so remeasure at every redraw rather than trusting startup geometry.
+# gum draws on /dev/tty, so measure that rather than inherited COLUMNS.
+measure_terminal() {
+  TERM_WIDTH=$(stty size 2>/dev/null </dev/tty | awk '{print $2}')
+  (( TERM_WIDTH > 0 )) || TERM_WIDTH=${COLUMNS:-80}
+
+  PADDING_LEFT=$(((TERM_WIDTH - LOGO_WIDTH) / 2))
+  (( PADDING_LEFT < 0 )) && PADDING_LEFT=0
+  PADDING_LEFT_SPACES=$(printf "%*s" "$PADDING_LEFT" "")
+
+  PADDING="0 0 0 $PADDING_LEFT"
+  export GUM_CHOOSE_PADDING="$PADDING"
+  export GUM_FILTER_PADDING="$PADDING"
+  export GUM_INPUT_PADDING="$PADDING"
+  export GUM_SPIN_PADDING="$PADDING"
+  export GUM_TABLE_PADDING="$PADDING"
+  export GUM_CONFIRM_PADDING="$PADDING"
+}
+measure_terminal
+
+# The live VT resizes late during boot: tty1 starts as the 80-column boot
+# console and only grows once the kernel framebuffer/KMS takes over (noticeably
+# late in VMs). The logo is wider than 80 columns, so a first draw against that
+# transient narrow console wraps the logo ("smushed") and can't center it
+# (padding clamps to 0, so it hugs the left). A terminal emulator (or sudo's
+# pty) has the same problem the other way: it reports a stale 24x80 for a few
+# hundred ms after start before its real winsize is set. Either way, hold the
+# first draw until the width settles at (or above) the logo width. A real VT
+# that never widens (e.g. nomodeset) still proceeds after the cap.
+wait_for_stable_terminal() {
+  local width last="" stable=0 waited=0
+  while (( waited < 5000 )); do
+    width=$(stty size 2>/dev/null </dev/tty | awk '{print $2}')
+    [[ $width =~ ^[0-9]+$ ]] || width=0
+    if [[ $width == "$last" ]] && (( width >= LOGO_WIDTH )); then
+      (( ++stable >= 3 )) && break
+    else
+      stable=0
+    fi
+    last=$width
+    sleep 0.2
+    (( waited += 200 ))
+  done
+}
+
+clear_logo() {
+  measure_terminal
+  draw_screen
+}
+
+# The logo, and the line a step puts under it, in one write over the screen
+# before. Clearing first and then starting gum to draw showed a blank screen
+# between questions, so everything is rendered before the screen is touched:
+# then the cursor goes home, each line overwrites the old one and erases what
+# is left of it, and only what lies below the new lines is cleared.
+draw_screen() {
+  local screen
+  screen=$(gum style --foreground 2 --padding "1 0 0 $PADDING_LEFT" "$(<"$LOGO_PATH")")
+  [[ -z ${1:-} ]] || screen+=$'\n\n'$(gum style --padding "0 0 0 $PADDING_LEFT" "$1")
+  # Purely visual screen redraws go straight to /dev/tty so the install log
+  # (which stdout is teed into) does not collect repeated ASCII banners.
+  printf '\033[H%s\033[K\n\033[J' "${screen//$'\n'/$'\033[K\n'}" >/dev/tty
+}
+
+# Where Just try starts from: media that carry the Try layer offer it.
+TRY_LAYER="${TRY_LAYER:-/run/archiso/bootmnt/arch/$(uname -m)/omarchy-try.sfs}"
+
+# The welcome's choices, centered from row $1 of a $2-column screen, with
+# choice $3 (0 Start Install, 1 Just try) highlighted: Start Install, and
+# under it, on media that carry the Try layer, Space for Just try. The
+# highlighted line is drawn in the text colour, as clear as the tagline, and
+# the other as subdued subtext: the welcome opens with Start Install plain to
+# see and Just try beneath it.
+greeter_choices() {
+  local row=$1 cols=$2 selected=${3:-0} text pad i
+  local -a texts=("$(t greeter.hint)") styles=('\033[0m' '\033[90m')
+  [[ -f $TRY_LAYER ]] && texts+=("$(t greeter.try)")
+  for i in "${!texts[@]}"; do
+    text=${texts[i]}
+    pad=$(((cols - $(display_width "$text")) / 2)); (( pad < 0 )) && pad=0
+    printf "\033[%d;%dH\033[2K%b%s\033[0m" "$((row + i))" "$((pad + 1))" "${styles[$((i == selected ? 0 : 1))]}" "$text"
+  done
+}
+
+# Vertically-centered welcome shown once before the keyboard step — the same
+# frame the deferred-provisioning first boot opens on, so install and first boot
+# bookend the setup identically. Logo, the Omarchy tagline, and Start Install,
+# centered like the boot logo, with Just try under it where the medium carries
+# Try Omarchy: Space tries, Down and Up move the highlight between the two,
+# and Return starts the highlighted one, into greeter_choice (install or
+# try). Return alone installs.
+#
+# The choice is made here, once Linux drives the keyboard, and not in the boot
+# menu: GRUB and syslinux read keys through the firmware, which drives only
+# keyboards that speak the USB boot protocol. A wired Apple Magic Keyboard does
+# not, and reaches nothing before Linux runs.
+greeter() {
+  local rows logo_h content_h top cols logo_row tagline_row hint_row
+  local tagline anim size status resized key rest selected=0 last=0
+
+  [[ -f $TRY_LAYER ]] && last=1
+
+  # Drawn again whenever the console changes size while it waits: the screen
+  # is laid out for the size it had, and a console that grows afterwards (KMS
+  # taking over later than wait_for_stable_terminal allows for, a VM window
+  # resized) would leave the logo clipped at the left edge with its animation
+  # beside it. Every later screen measures as it draws.
+  while true; do
+  size=$(stty size 2>/dev/null </dev/tty)
+  measure_terminal
+  cols=$TERM_WIDTH
+  rows=${size% *}
+  [[ $rows =~ ^[0-9]+$ ]] || rows=${LINES:-24}
+  logo_h=$(wc -l <"$LOGO_PATH")
+
+  # logo + blank + tagline + blank + hint, and Just try under it
+  content_h=$((logo_h + 4 + last))
+  top=$(((rows - content_h) / 2))
+  (( top < 0 )) && top=0
+  logo_row=$((top + 1))
+  tagline_row=$((top + logo_h + 2))
+  hint_row=$((top + logo_h + 4))
+
+  # Purely visual welcome screen: draw straight to /dev/tty so the install log
+  # (which stdout is teed into) does not collect repeated ASCII banners.
+  {
+    printf '\033[?25l\033[H\033[2J'
+
+    printf '\033[%d;1H' "$logo_row"
+    gum style --foreground 2 --padding "0 0 0 $PADDING_LEFT" "$(<"$LOGO_PATH")"
+
+    tagline=$(t greeter.tagline)
+    tpad=$(((cols - $(display_width "$tagline")) / 2)); (( tpad < 0 )) && tpad=0
+    printf '\033[%d;%dH%s' "$tagline_row" "$((tpad + 1))" "$tagline"
+    (( tagline_row < rows )) && printf '\n'
+
+    greeter_choices "$hint_row" "$cols" "$selected"
+    (( hint_row + last < rows )) && printf '\n'
+  } >/dev/tty
+
+  # First frame is on screen: record monotonic boot-to-logo seconds and
+  # release the background medium-hashing chain now that boot reads are done.
+  local ready_marker=${OMARCHY_GREETER_READY_FILE:-/run/omarchy-iso/greeter-ready}
+  if [[ ! -e $ready_marker ]]; then
+    mkdir -p "${ready_marker%/*}" 2>/dev/null || true
+    cut -d' ' -f1 /proc/uptime >"$ready_marker" 2>/dev/null || : >"$ready_marker" 2>/dev/null || true
+  fi
+
+  # ColorShift the logo: a green base (indexed color 2) with a cyan accent (6)
+  # drifting through, settling on green. Indexed ANSI colors, not hex — the
+  # framebuffer console can't render truecolor faithfully (it crushes the
+  # palette to a muddy lavender), but the 16 indexed colors map to the Tokyo
+  # Night palette and render true. --xterm-colors is what keeps them indexed:
+  # ttfx resolves even indexed stops to truecolor otherwise, which would put the
+  # settle color out of step with the `gum style --foreground 2` logo underneath.
+  # One long-running invocation (many cycles) so it never restarts — a restart is
+  # what flashed. The effect reads from /dev/null so it never swallows the
+  # Return; --reuse-canvas paints upward from the saved cursor, anchored one row
+  # below the logo.
+  #
+  # kmscon draws 256-colour codes as xterm's own colours, not the palette's,
+  # and 24-bit ones as given: there the stops are the palette's green and cyan.
+  local colors=(--xterm-colors) green=2 bright_green=10 cyan=6
+  if [[ ${OMARCHY_KMSCON:-} == 1 ]]; then
+    colors=() green=9ece6a bright_green=9ece6a cyan=7dcfff
+  fi
+  printf '\033[%d;1H\0337' "$((logo_row + logo_h))" >/dev/tty
+  # Run ttfx directly (not inside a `while` subshell) so $anim is ttfx's own
+  # PID: killing a wrapping subshell would orphan ttfx, which then keeps
+  # painting the logo over the keyboard step. --cycles is high enough that it
+  # never ends on its own before Return.
+  # Two columns narrower than the console: ttfx centers its text two columns
+  # right of plain centering, so a full-width canvas would sit the animated
+  # logo a column off the gum-drawn one underneath it.
+  ttfx -i "$LOGO_PATH" \
+    --canvas-width "$((cols > 2 ? cols - 2 : cols))" \
+    --anchor-text c \
+    --frame-rate 60 \
+    --reuse-canvas \
+    "${colors[@]}" \
+    colorshift \
+    --gradient-stops "$green" "$bright_green" "$cyan" "$bright_green" \
+    --gradient-frames 3 \
+    --cycles 1000 \
+    --final-gradient-stops "$green" \
+    </dev/null >/dev/tty 2>/dev/null &
+  anim=$!
+
+  # One key at a time, with no echo, since Space is a key of its own here.
+  # Return (a newline, or a carriage return on a raw terminal) starts the
+  # highlighted choice, as does a tty that cannot be read; Space tries where
+  # Just try is offered. An arrow comes as an escape sequence, ESC [ B, or
+  # ESC O B in application cursor mode, on the console and in kmscon alike.
+  # Twice a second the size is looked at again.
+  stty -icanon -echo </dev/tty 2>/dev/null || true
+  resized=false
+  greeter_choice=install
+  while true; do
+    status=0 key=""
+    IFS= read -rsN1 -t 0.5 key </dev/tty || status=$?
+    if (( status > 128 )); then
+      [[ $(stty size 2>/dev/null </dev/tty) == "$size" ]] || { resized=true; break; }
+      continue
+    fi
+    (( status == 0 )) || break
+    case $key in
+      $'\n' | $'\r')
+        (( selected == 1 )) && greeter_choice=try
+        break
+        ;;
+      ' ') (( last )) && { greeter_choice=try; break; } ;;
+      $'\e')
+        rest=""
+        IFS= read -rsN2 -t 0.1 rest </dev/tty || true
+        case $rest in
+          '[B' | 'OB') selected=$last ;;
+          '[A' | 'OA') selected=0 ;;
+          *) continue ;;
+        esac
+        greeter_choices "$hint_row" "$cols" "$selected" >/dev/tty
+        ;;
+    esac
+  done
+  # Tolerate ttfx's kill signal in `wait` so a future `set -e` here can't abort.
+  kill "$anim" 2>/dev/null
+  wait "$anim" 2>/dev/null || true
+  # ttfx leaves the tty in raw/no-echo mode when killed; restore it or the gum
+  # prompts in the keyboard step that follows silently die.
+  stty sane </dev/tty 2>/dev/null || true
+  $resized || break
+  done
+  # Reset the screen so the leftover animation frame doesn't linger under the
+  # keyboard step that follows.
+  printf '\033[0m\033[H\033[2J\033[?25h' >/dev/tty
+  return 0
+}
+
+abort() {
+  gum style --padding "0 0 0 ${PADDING_LEFT:-0}" "${1:-$(t abort.default)}"
+  echo
+  gum style --padding "0 0 0 ${PADDING_LEFT:-0}" "$(t abort.retry ./.automated_script.sh)"
+  exit 1
+}
+
+step() {
+  measure_terminal
+  draw_screen "$1"
+  echo
+}
+
+# Padded body text to line up with the logo and gum widgets, wrapped inside the
+# logo column (or terminal width on narrow consoles) so long lines never spill
+# back to column 0.
+say() {
+  local pad=${PADDING_LEFT:-0} term=${TERM_WIDTH:-0}
+  local width=$((pad + ${LOGO_WIDTH:-0}))
+  if (( term > 0 && (width <= pad || width > term) )); then
+    width=$term
+  fi
+  if (( width > pad )); then
+    gum style --padding "0 0 0 $pad" --width "$width" "$@"
+  else
+    gum style --padding "0 0 0 $pad" "$@"
+  fi
+}
+
+notice() {
+  clear_logo
+  echo
+  gum spin --spinner "pulse" --title "$1" -- sleep "${2:-2}"
+  echo
+}
+
+# JUST TRY
+#
+# The screen while Try starts. The soft reboot ends kmscon, and with it what it
+# drew, and getty@tty1 clears its console as it stops: the screen stayed black
+# until the session drew (7 s in QEMU before SDDM alone). So the logo and the
+# message go on a console of their own, $TRY_VT, which no getty owns (logind
+# starts them on 1 to 6), and the screen switches to it while the live system
+# stops. At the end, systemd switches back to tty1 and frees every other
+# console (reduce_vt() in its src/core/main.c). So the screen is also kept in
+# /run, which the soft reboot keeps: omarchy-try draws it on tty1 once getty
+# has let go of it and keeps it there in graphics mode, so the switch lands on
+# it and it stays until the desktop takes it over.
+TRY_VT="${TRY_VT:-7}"
+TRY_CONSOLE="${TRY_CONSOLE:-/dev/tty$TRY_VT}"
+TRY_SCREEN="${TRY_SCREEN:-/run/omarchy-try/console}"
+
+try_console() {
+  local size drawn="" rows cols logo_h top pad text tpad line screen i tries=0
+
+  [[ -w $TRY_CONSOLE ]] || return 1
+  i18n_console_font "$TRY_CONSOLE"
+  size=$(stty size 2>/dev/null <"$TRY_CONSOLE") || return 1
+  logo_h=$(wc -l <"$LOGO_PATH")
+  text=$(t start.starting)
+  # The kernel's framebuffer console takes a console over only once the screen
+  # shows it in text mode, which is this switch (fbcon's deferred takeover),
+  # and sets its own grid then. The size read before can be the placeholder
+  # console's, which put the logo in the top left corner in QEMU. So the screen
+  # is drawn again, once, if the size changes in the half second after.
+  while true; do
+    rows=${size% *} cols=${size#* }
+    [[ $rows =~ ^[0-9]+$ && $cols =~ ^[0-9]+$ ]] || return 1
+    top=$(((rows - logo_h - 2) / 2)); (( top < 0 )) && top=0
+    pad=$(((cols - LOGO_WIDTH) / 2)); (( pad < 0 )) && pad=0
+    tpad=$(((cols - $(display_width "$text")) / 2)); (( tpad < 0 )) && tpad=0
+    # Tokyo Night's background, green and text, as kmscon draws them.
+    screen=$(
+      i=0
+      printf '\033]P01a1b26\033]P29ece6a\033]P7a9b1d6'
+      printf '\033[0m\033[?25l\033[H\033[2J'
+      while IFS= read -r line; do
+        printf '\033[%d;%dH\033[32m%s' "$((top + 1 + i))" "$((pad + 1))" "$line"
+        (( ++i ))
+      done <"$LOGO_PATH"
+      printf '\033[%d;%dH\033[0m%s' "$((top + logo_h + 2))" "$((tpad + 1))" "$text"
+    )
+    # Once switched, the screen is on its console whatever this draw does.
+    if ! printf '%s' "$screen" >"$TRY_CONSOLE"; then
+      [[ -n $drawn ]]
+      return
+    fi
+    mkdir -p "${TRY_SCREEN%/*}" && printf '%s' "$screen" >"$TRY_SCREEN"
+    [[ -n $drawn ]] && return 0
+    drawn=$size
+    # The console the installer runs on, tty1 or one it was started on by
+    # hand, for a Try that cannot start to go back to.
+    TRY_BACK_VT=$(fgconsole 2>/dev/null) || TRY_BACK_VT=1
+    chvt "$TRY_VT"
+    while (( tries++ < 10 )); do
+      sleep 0.05
+      size=$(stty size 2>/dev/null <"$TRY_CONSOLE") || return 0
+      [[ $size != "$drawn" ]] && continue 2
+    done
+    return 0
+  done
+}
+
+# Picked on the welcome: Try Omarchy from the medium (omarchy-try), by a soft
+# reboot that ends this installer. Returns only when Try could not start,
+# after saying why, for the welcome to be shown again.
+start_try() {
+  local error on_console=false
+
+  # The installer's own screen only when the starting console cannot be had:
+  # drawn first, it showed for a moment, its logo at the top, before the
+  # switch to the centred one.
+  try_console 2>/dev/null && on_console=true
+  $on_console || step "$(t start.starting)"
+  if error=$(omarchy-try 2>&1 >/dev/null); then
+    # The soft reboot is under way, and it ends this installer with the
+    # rest of the live system. Returning would start an install. Wait in
+    # bash alone: a program started now loads from the stick while the live
+    # system shuts down and reads it, and one still loading when its SIGTERM
+    # comes holds the session up 5 s and fails it, which carries into Try.
+    # The coprocess is bash forked, and waits on a pipe nobody writes.
+    coproc { read -r _; }
+    while true; do wait; done
+  fi
+  # Back to the console the installer runs on.
+  $on_console && chvt "${TRY_BACK_VT:-1}"
+  step "$(t start.failed)"
+  say "$error"
+  echo
+  gum choose "$(t common.back)" >/dev/null || true
+}
+
+# STEP 0: LANGUAGE
+#
+# Every Omarchy language is offered. One with a catalog here also switches the
+# installer; the rest, in scripts the console font cannot draw, are listed by
+# their English name and only set the installed system's language.
+
+LANGUAGES_JSON="${LANGUAGES_JSON:-$OMARCHY_PATH/default/i18n/locales.json}"
+
+# A preset ISO (--preset) answers any of the language, the keyboard (a label
+# of the setup form's list) and the timezone, and does not ask for those.
+PRESET_FILE="${PRESET_FILE:-$OMARCHY_ISO_SHARE/preset.json}"
+preset() {
+  jq -r --arg field "$1" '.[$field] // empty' "$PRESET_FILE" 2>/dev/null || true
+}
+preset_language=$(preset language)
+preset_keyboard=$(preset keyboard)
+preset_timezone=$(preset timezone)
+preset_encrypt=$(preset encrypt)
+preset_autologin=$(preset autologin)
+language=${preset_language:-en}
+
+# The setup form takes its language and defaults from the language picked here:
+# the layout that goes with it, and its country's capital for when the network
+# cannot guess a timezone. A language with no single country (English, Arabic,
+# Swahili, Tamil) falls back to UTC: with no fallback the form opens a search,
+# where Enter takes the first zone, Africa/Abidjan.
+LANGUAGE_DEFAULTS="${LANGUAGE_DEFAULTS:-$OMARCHY_ISO_SHARE/language-defaults.json}"
+
+language_default() {
+  jq -r --arg code "$language" --arg field "$1" '.[$code][$field] // empty' "$LANGUAGE_DEFAULTS" 2>/dev/null
+}
+
+set_form_language() {
+  # The form's text comes from Omarchy's catalogs, which have every language;
+  # on a console that cannot draw this one it stays English like the rest.
+  OMARCHY_FORM_LANGUAGE=$language
+  i18n_translated "$language" || OMARCHY_FORM_LANGUAGE=en
+  OMARCHY_FORM_KEYBOARD_DEFAULT=$(language_default keyboard)
+  OMARCHY_FORM_KEYBOARD_DEFAULT=${OMARCHY_FORM_KEYBOARD_DEFAULT:-English (US)}
+  OMARCHY_FORM_TIMEZONE_FALLBACK=$(language_default timezone)
+  OMARCHY_FORM_TIMEZONE_FALLBACK=${OMARCHY_FORM_TIMEZONE_FALLBACK:-UTC}
+  export OMARCHY_FORM_LANGUAGE OMARCHY_FORM_KEYBOARD_DEFAULT OMARCHY_FORM_TIMEZONE_FALLBACK
+}
+
+language_label() {
+  local field=englishName
+  i18n_translated "$1" && field=name
+  jq -r --arg code "$1" --arg field "$field" '.[$code][$field] // $code' "$LANGUAGES_JSON" 2>/dev/null || printf '%s' "$1"
+}
+
+# "label<TAB>code" rows, current language first and the rest alphabetical by what is shown.
+language_rows() {
+  local translated code
+  # Native names only for catalogs this console can draw: a CJK name would be
+  # boxes on the plain console, so there Chinese is listed by its English name.
+  translated=$(for code in $(cd "$OMARCHY_ISO_I18N_DIR" && printf '%s\n' *.json | sed 's/\.json$//'); do
+    i18n_translated "$code" && printf '%s\n' "$code"
+  done | jq -R . | jq -sc .)
+  jq -r --argjson translated "$translated" --arg selected "$language" '
+    to_entries
+    | map({code: .key, label: (if (.key | IN($translated[])) then .value.name else .value.englishName end)})
+    | sort_by(.code != $selected, (.label | sub("^Í"; "I") | sub("^Č"; "C") | ascii_downcase))
+    | .[] | "\(.label)\t\(.code)"
+  ' "$LANGUAGES_JSON"
+}
+
+# The first screen of the install, so it carries the intro and the hidden
+# Ctrl+C entry into deferred provisioning; before a language is picked they
+# read in English.
+# Callers re-check defer_provisioning after this returns.
+language_form() {
+  local choice status rows
+
+  if [[ -z $preset_language && -r $LANGUAGES_JSON ]]; then
+    while true; do
+      clear_logo
+      echo
+      say "$(t keyboard.intro)"
+      say --foreground 8 "$(t keyboard.anotherOwner)"
+      echo
+      # Keep the default first and the search empty, as on the timezone picker.
+      # gum filter returns the label; map it back to its language code below.
+      rows=$(language_rows)
+      choice=$(cut -f1 <<<"$rows" | gum filter --height 10 \
+        --header "$(t language.header)") && status=0 || status=$?
+      if ((status == 0)) && [[ -n $choice ]]; then
+        choice=$(awk -F '\t' -v label="$choice" '$1 == label {print $2; exit}' <<<"$rows")
+        [[ -n $choice ]] && break
+      fi
+
+      # shellcheck disable=SC2154 # set by setup-form.sh, which comes from Omarchy
+      if ((status == OMARCHY_FORM_SIGNAL)) && confirm_prepare_for_another_owner; then
+        defer_provisioning=true
+        return 0
+      fi
+      # Esc, or a declined Ctrl+C: nothing precedes the first screen, so ask again.
+    done
+    language=$choice
+  fi
+
+  i18n_load "$language"
+  set_form_language
+}
+
+# STEP 1: KEYBOARD LAYOUT
+
+keyboard_form() {
+  local status
+
+  while true; do
+    # A preset keyboard is the setup form's row of that label, loaded below
+    # like a picked one, so the disk password is typed under it.
+    if [[ -n $preset_keyboard ]]; then
+      # shellcheck disable=SC2154 # set by setup-form.sh, which comes from Omarchy
+      IFS='|' read -r keyboard_label keyboard keyboard_input_method keyboard_xkb_layout < <(
+        printf '%s\n' "$OMARCHY_KEYBOARD_LAYOUTS" | awk -F'|' -v c="$preset_keyboard" '$1==c{print; exit}')
+      keyboard_input_method=${keyboard_input_method:-none}
+      break
+    fi
+
+    # Under the heading of the language before it and the account steps
+    # after it, so the screen does not shift from one to the next.
+    step "$(t keyboard.intro)"
+    if ! i18n_translated "$language"; then
+      # English on purpose: there is no catalog for this language to say it in.
+      say --foreground 8 "The installer stays in English. Omarchy will be in $(language_label "$language") once installed."
+      echo
+    fi
+
+    omarchy_prompt_keyboard && status=0 || status=$?
+    ((status == 0)) && break
+
+    # Esc means "back", to the language picker, which can arm deferred provisioning.
+    # shellcheck disable=SC2154 # set by setup-form.sh, which comes from Omarchy
+    if ((status == OMARCHY_FORM_BACK)); then
+      language_form
+      $defer_provisioning && return 0
+      continue
+    fi
+
+    ((status == OMARCHY_FORM_SIGNAL)) && continue
+    abort
+  done
+
+  # Only attempt to load keyboard layout if we're on a real console
+  # loadkeys only works on Linux virtual consoles (tty), not in terminal emulators
+  if [[ $(tty 2>/dev/null) == "/dev/tty"* ]]; then
+    loadkeys "$keyboard" 2>/dev/null
+  fi
+
+  # kmscon reads keys through XKB and picks its font once, at its start:
+  # relaunch it with the layout just picked so the password is typed under the
+  # layout it will be entered with at boot, and with the Han forms of a
+  # language picked again on the way back (Chinese, then Japanese).
+  if [[ ${OMARCHY_KMSCON:-} == 1 ]] &&
+    [[ $(omarchy_keymap_xkb "$keyboard") != "${OMARCHY_KMSCON_XKB:-}" ||
+      $(omarchy_kmscon_face "$language") != "${OMARCHY_KMSCON_FACE:-}" ]]; then
+    switch_to_kmscon user
+  fi
+}
+
+# ── kmscon handoff ──────────────────────────────────────────────────────────
+#
+# .automated_script.sh runs the configurator inside kmscon, which takes its
+# keyboard layout and font once, at its start. To change either, the
+# configurator saves the answers so far and exits 75; .automated_script.sh
+# starts kmscon again, which runs the installer from the saved stage.
+
+KMSCON_SWITCH=75
+# The runtime's launcher, for the layout and font kmscon would start with.
+KMSCON_LIB="${KMSCON_LIB:-/usr/share/omarchy-iso/kmscon.sh}"
+[[ -r $KMSCON_LIB ]] || KMSCON_LIB="$OMARCHY_PATH/install/provisioning/kmscon.sh"
+# shellcheck disable=SC1090
+source "$KMSCON_LIB"
+# shellcheck source=SCRIPTDIR/../usr/share/omarchy-iso/kmscon-session.sh
+source "$OMARCHY_ISO_SHARE/kmscon-session.sh"
+
+switch_to_kmscon() {
+  local resume_stage=$1
+  # Outside the kmscon tty1 started, by hand on another VT, nothing would
+  # start it again: carry on in this one.
+  kmscon_save_answers resume_stage language keyboard keyboard_label keyboard_input_method \
+    keyboard_xkb_layout defer_provisioning timezone username password password_hash hostname || return 0
+  exit $KMSCON_SWITCH
+}
+
+# Ctrl+C on the first screen offers to prepare the machine for another owner.
+# Confirm it before committing, so an accidental Ctrl+C doesn't silently switch
+# the whole install.
+confirm_prepare_for_another_owner() {
+  clear_logo
+  echo
+  say "$(t owner.title)"
+  say --foreground 8 "$(t owner.detail)"
+  echo
+  gum confirm --affirmative "$(t owner.yes)" --negative "$(t owner.no)" "$(t owner.prompt)"
+}
+
+# The user step. Deferred-provisioning installs skip it entirely — the machine's first owner
+# picks their keyboard and creates their user in the first-boot setup, so the
+# operator sets nothing user-specific.
+
+user_form() {
+  step "$(t keyboard.intro)"
+
+  # Each prompt reports 0 (set), OMARCHY_FORM_BACK (Esc), or OMARCHY_FORM_SIGNAL
+  # (Ctrl+C). Both non-zero cases unwind to user_step, which decides what they
+  # mean here; the form itself never aborts.
+  if [[ -n $preset_timezone ]]; then
+    timezone=$preset_timezone
+  else
+    omarchy_prompt_timezone || return $?
+  fi
+  omarchy_prompt_username || return $?
+  omarchy_prompt_password || return $?
+
+  # Hash the password with SHA-512 crypt ($6$), which is what openssl passwd offers
+  password_hash=$(printf '%s' "$password" | openssl passwd -6 -stdin)
+
+  omarchy_generate_hostname
+}
+
+# Returns 0 on confirmed account details, or as soon as the keyboard screen
+# arms deferred provisioning.
+user_step() {
+  local status
+
+  while true; do
+    user_form && status=0 || status=$?
+    if ((status != 0)); then
+      # Esc unwinds to the start of the form. Ctrl+C has no side channel in the
+      # user step (only the keyboard and disk screens give it a meaning), so it
+      # keeps its long-standing behaviour of ending the install.
+      ((status == OMARCHY_FORM_BACK)) || abort
+      keyboard_form
+      $defer_provisioning && return 0
+      continue
+    fi
+
+    # The answers the user gave; what the ISO presets is not theirs to check,
+    # and a username and password alone need no second look.
+    [[ -n $preset_language && -n $preset_keyboard && -n $preset_timezone ]] && break
+
+    # The region the timezone settles, from the orchestrator's own lookup.
+    # Global installs keep the summary exactly as it was.
+    region=$(cd "$OMARCHY_ISO_SHARE" && python -m orchestrator.region "$timezone") || region="global"
+
+    # Tab-separated, as layouts have commas ("Chinese (Simplified, Pinyin)").
+    # Add manual padding since gum table -p doesn't respect padding
+    {
+      printf '%s\t%s\n' "$(t summary.field)" "$(t summary.value)"
+      [[ -n $preset_language ]] || printf '%s\t%s\n' "$(t summary.language)" "$(language_label "$language")"
+      [[ -n $preset_keyboard ]] || printf '%s\t%s\n' "$(t summary.keyboard)" "${keyboard_label:-$keyboard}"
+      [[ -n $preset_timezone ]] || printf '%s\t%s\n' "$(t summary.timezone)" "$timezone"
+      [[ $region == "global" ]] || printf '%s\t%s\n' "$(t summary.region)" "$region"
+      printf '%s\t%s\n' "$(t summary.username)" "$username"
+      printf '%s\t%s\n' "$(t summary.password)" "$(printf "%${#password}s" | tr ' ' '*')"
+    } | gum table -s $'\t' -p | sed "s/^/${PADDING_LEFT_SPACES}/"
+
+    echo
+    if gum confirm --affirmative "$(t common.yes)" --negative "$(t common.change)" "$(t summary.prompt)"; then
+      break
+    else
+      # Every answer on the summary can be changed, the language first.
+      language_form
+      $defer_provisioning && return 0
+      keyboard_form
+      $defer_provisioning && return 0
+    fi
+  done
+}
+
+# STEP 3: DISK
+
+get_disk_info() {
+  local device="$1"
+  local size vendor model label
+
+  # Get basic disk information
+  size=$(lsblk -dno SIZE "$device" 2>/dev/null | tr -d ' ')
+  vendor=$(lsblk -dno VENDOR "$device" 2>/dev/null | sed 's/ *$//')
+  model=$(lsblk -dno MODEL "$device" 2>/dev/null | sed 's/ *$//')
+
+  # Combine vendor and model, avoiding duplication
+  label=""
+  if [[ -n $vendor && -n $model ]]; then
+    if [[ $model == *$vendor* ]]; then
+      label="$model"
+    else
+      label="$vendor $model"
+    fi
+  elif [[ -n $model ]]; then
+    label="$model"
+  elif [[ -n $vendor ]]; then
+    label="$vendor"
+  fi
+
+  # Format display string
+  local display="$device"
+  [[ -n $size ]] && display="$display ($size)"
+  [[ -n $label ]] && display="$display - $label"
+
+  # Append compact partition summary
+  local part_summary
+  part_summary=$(lsblk -nro TYPE,NAME,FSTYPE,MOUNTPOINT "$device" 2>/dev/null | \
+    awk '$1=="part" { printf "%s%s%s", s, ($3==""?"unknown":$3), ($4==""?"":"("$4")"); s=", " }')
+  [[ -n $part_summary ]] && display+=" [$part_summary]"
+
+  echo "$display"
+}
+
+get_root_disk() {
+  local device="$1"
+  local parent
+
+  [[ -n $device ]] || return 1
+
+  # /run/archiso/bootmnt usually resolves to the boot partition, but the
+  # installer picker works with whole disks. Walk back to the parent disk so
+  # the install media itself never shows up as a wipe target.
+  device=$(readlink -f "$device" 2>/dev/null || printf "%s\n" "$device")
+
+  while true; do
+    parent=$(lsblk -dno PKNAME "$device" 2>/dev/null | tail -n1)
+    [[ -n $parent ]] || break
+    device="/dev/$parent"
+  done
+
+  if [[ $(lsblk -dno TYPE "$device" 2>/dev/null) == "disk" ]]; then
+    printf "%s\n" "$device"
+  fi
+}
+
+# BitLocker writes the "-FVE-FS-" signature at offset 3 of the partition.
+# tr drops the NUL bytes other partitions have there (LUKS, ext4, btrfs)
+# before bash reads them: bash drops them too, but warns on the installer's
+# screen for each partition. The signature has none, so it compares the same.
+detect_bitlocker() {
+  local p sig
+  for p in $(lsblk -lnpo NAME,TYPE "$disk" | awk '$2=="part"{print $1}'); do
+    sig=$(dd if="$p" bs=1 skip=3 count=8 status=none 2>/dev/null | tr -d '\0')
+    if [[ "$sig" == "-FVE-FS-" ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The firmware files the device tree names that the live system lacks, less
+# those a maker's package in the offline mirror installs: a package providing
+# qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
+# install/hardware/qualcomm/oem-firmware.sh uses to install it.
+qualcomm_firmware_uncovered() {
+  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name
+  local -A provided=()
+  if [[ -r $db ]]; then
+    while IFS= read -r name; do
+      provided[$name]=1
+    done < <(bsdtar -xOf "$db" '*/desc' 2>/dev/null | awk '
+      /^%PROVIDES%$/ { p = 1; next }
+      /^$/ { p = 0 }
+      p && /^qcom-firmware-/ { sub(/[<>=].*/, ""); print }')
+  fi
+  while IFS= read -r file; do
+    [[ -n $file ]] || continue
+    folder=${file%/*}
+    name=qcom-firmware-${folder#qcom/}
+    name=${name//\//-}
+    name=${name,,}
+    [[ -n ${provided[$name]:-} ]] || printf '%s\n' "$file"
+  done < <(qcom-firmware-extract --list-missing 2>/dev/null)
+}
+
+# Save vendor-signed Qualcomm firmware before a full-disk install removes Windows.
+# Missing firmware does not abort installation. Firmware a maker's package
+# covers is not missing: the install brings that package.
+#
+# Runs silently and records any warning in firmware_notice_lines so the
+# overwrite confirmation renders it inline instead of flashing a transient
+# screen that confirm_disk_overwrite immediately clears.
+firmware_notice_lines=()
+
+stage_qualcomm_firmware() {
+  firmware_notice_lines=()
+  command -v qcom-firmware-extract >/dev/null 2>&1 || return 0
+  [[ -d /sys/firmware/devicetree/base ]] || return 0
+
+  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log
+  local missing saved=0 name
+  local -a uncovered=()
+  local -A staged=()
+  mapfile -t uncovered < <(qualcomm_firmware_uncovered)
+  missing=${#uncovered[@]}
+  ((missing > 0)) || return 0
+
+  # The redirection needs /run/omarchy; without it the shell never ran the
+  # staging and every machine read "No Windows firmware found".
+  mkdir -p "${log%/*}"
+  qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
+  # Count only the uncovered files Windows supplied. The manifest also lists
+  # files a package covers, and those would make missing firmware look saved.
+  if [[ -r $stage/manifest ]]; then
+    while read -r name _; do
+      if [[ -n $name ]]; then
+        staged[$name]=1
+      fi
+    done <"$stage/manifest"
+  fi
+  for name in "${uncovered[@]}"; do
+    if [[ -n ${staged[$name]:-} ]]; then
+      saved=$((saved + 1))
+    fi
+  done
+  if ((saved >= missing)); then
+    return 0
+  elif ((saved > 0)); then
+    firmware_notice_lines=(
+      "$(t firmware.partial "$saved" "$missing")"
+      "$(t firmware.degraded)"
+      "$(t firmware.extract "\`sudo qcom-firmware-extract\`")"
+    )
+  else
+    firmware_notice_lines=("$(t firmware.none)")
+    if grep -q BitLocker "$log" 2>/dev/null; then
+      firmware_notice_lines+=(
+        "$(t firmware.bitlocker)"
+        "$(t firmware.bitlockerHint)"
+      )
+    fi
+    firmware_notice_lines+=(
+      "$(t firmware.degraded)"
+      "$(t firmware.extract "\`sudo qcom-firmware-extract\`")"
+    )
+  fi
+  printf '%s\n' "${firmware_notice_lines[@]}" >>"$log"
+}
+
+render_firmware_notice() {
+  (( ${#firmware_notice_lines[@]} > 0 )) || return 0
+  local i
+  for i in "${!firmware_notice_lines[@]}"; do
+    if (( i == 0 )); then
+      say --foreground 1 "${firmware_notice_lines[i]}"
+    else
+      say "${firmware_notice_lines[i]}"
+    fi
+  done
+  echo
+}
+
+# Look for an existing Windows ESP (FAT partition containing EFI/Microsoft) on $disk.
+detect_windows_esp() {
+  local p tmp_mp
+  for p in $(blkid -t TYPE=vfat -o device 2>/dev/null); do
+    [[ "$p" == "$disk"* ]] || continue
+    tmp_mp=$(mktemp -d)
+    if mount -t vfat -o ro "$p" "$tmp_mp" 2>/dev/null; then
+      if [[ -d "$tmp_mp/EFI/Microsoft" ]]; then
+        umount "$tmp_mp" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"
+        rmdir "$tmp_mp" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"
+        echo "$p"
+        return 0
+      fi
+      umount "$tmp_mp" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"
+    fi
+    rmdir "$tmp_mp" 2>/dev/null || true
+  done
+  return 1
+}
+
+to_gb() {
+  awk -v bytes="$1" 'BEGIN {printf "%.1fGB", bytes/1024/1024/1024}'
+}
+
+# The ISO build records its architecture and, on aarch64, the kernel the image
+# boots and installs (see build-iso.sh). One aarch64 image serves every board.
+iso_arch=$(cat /root/omarchy_arch 2>/dev/null || uname -m)
+if [[ $iso_arch == aarch64 && ! -s /root/omarchy_kernel ]]; then
+  echo "Error: this aarch64 ISO does not record the kernel it was built with" >&2
+  exit 1
+fi
+
+# T2 Macs need their own kernel for keyboard/wifi drivers. aarch64 images are
+# built for one platform kernel (linux-omarchy today), recorded by the
+# build, and nothing else boots.
+iso_kernel=$(cat /root/omarchy_kernel 2>/dev/null || true)
+detect_kernel() {
+  if [[ $iso_arch == aarch64 ]]; then
+    echo "$iso_kernel"
+  elif lspci -nn 2>/dev/null | grep -q "106b:180[12]"; then
+    echo "linux-t2"
+  else
+    echo "linux-omarchy"
+  fi
+}
+
+# Limine's UEFI binary and the package mirrors follow the architecture. The
+# mirror lines are pasted into the JSON heredocs below, which do not reprocess
+# a variable's value: $repo/$arch stay literal here without backslashes.
+if [[ $iso_arch == aarch64 ]]; then
+  limine_efi_binary="limine_aa64.efi"
+  archinstall_custom_servers='            {"url": "https://arm-mirror.omarchy.org/$arch/$repo"}'
+else
+  limine_efi_binary="limine_x64.efi"
+  archinstall_custom_servers='            {"url": "https://mirror.omarchy.org/$repo/os/$arch"},
+            {"url": "https://mirror.rackspace.com/archlinux/$repo/os/$arch"},
+            {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
+fi
+
+# Save the account details the installer consumes as archinstall credentials,
+# the LUKS passphrase among them when the disk is encrypted. The git identity
+# is asked for after first login rather than here.
+# Deferred-provisioning installs defer the user to first boot: no credentials, and the
+# orchestrator generates a throwaway LUKS passphrase itself.
+write_user_files() {
+  if $defer_provisioning; then
+    cat <<-_EOF_ >user_credentials.json
+{
+    "users": []
+}
+_EOF_
+    return
+  fi
+
+  local password_escaped password_hash_escaped username_escaped encryption_password_block=""
+  password_escaped=$(echo -n "$password" | jq -Rsa)
+  password_hash_escaped=$(echo -n "$password_hash" | jq -Rsa)
+  username_escaped=$(echo -n "$username" | jq -Rsa)
+
+  if $encrypt_disk; then
+    encryption_password_block="    \"encryption_password\": $password_escaped,
+"
+  fi
+
+  cat <<-_EOF_ >user_credentials.json
+{
+$encryption_password_block    "root_enc_password": $password_hash_escaped,
+    "users": [
+        {
+            "enc_password": $password_hash_escaped,
+            "groups": [],
+            "sudo": true,
+            "username": $username_escaped
+        }
+    ]
+}
+_EOF_
+}
+
+# Show what a dry run would have written, then leave no trace behind.
+print_dry_run_files() {
+  echo -e "User Configuration:"
+  cat user_configuration.json
+
+  echo -e "\n\nUser Credentials:"
+  cat user_credentials.json
+
+  rm -f user_configuration.json user_credentials.json
+}
+
+# Shared error screen for every "can't fit Omarchy here" outcome of the
+# partition install. Offers the partition tool as the meaningful second
+# action so users have a way to actually fix the situation.
+not_enough_space() {
+  local available="${1:-0}"
+  step "$(t space.title "$disk")"
+  say --foreground 1 "$(t space.detail "$disk" "$(to_gb $available)")"
+  say "$(t space.hint "$disk")"
+  echo
+  if ! gum confirm --affirmative "$(t common.back)" --negative "$(t space.openTool)" "$(t space.prompt)"; then
+    open_partition_tool
+  fi
+  return 1
+}
+
+# Largest unallocated region on $1 as "<start_b> <end_b> <size_b>", or empty
+# if parted reports no free region with positive size.
+largest_free_region() {
+  local target_disk="$1"
+  # -s (script mode) keeps parted from prompting on stderr for warnings
+  # like a stale GPT backup; without it the configurator hangs invisibly.
+  parted -ms "$target_disk" unit B print free </dev/null 2>/dev/null | \
+    awk -F: '
+      $NF ~ /free/ {
+        start=$2; end=$3; size=$4;
+        gsub(/B/, "", start);
+        gsub(/B/, "", end);
+        gsub(/B/, "", size);
+        if (size+0 > max_size+0) {
+          max_size=size; max_start=start; max_end=end;
+        }
+      }
+      END {
+        if (max_size+0 > 0) printf "%s %s %s\n", max_start, max_end, max_size;
+      }'
+}
+
+# Confirm the install. Every install is encrypted: a machine that should boot
+# with nobody there turns on Passwordless Login (Setup > Security) instead.
+# Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
+confirm_install() {
+  local heading="$1" prompt="$2" notice="${3:-}" warning_heading="${4:-}" warning_detail="${5:-}" confirm_status
+  local -a confirm_args=(--affirmative "$(t install.yes)" --negative "$(t common.change)")
+
+  clear_logo
+  echo
+  [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
+  if [[ -n $warning_heading ]]; then
+    say --foreground 1 "$warning_heading"
+    [[ -n $warning_detail ]] && say "$warning_detail"
+    echo
+    confirm_args+=(--default=false)
+  fi
+  say "$heading"
+  echo
+  gum confirm "${confirm_args[@]}" "$prompt"
+  confirm_status=$?
+
+  case $confirm_status in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) abort ;;
+  esac
+}
+
+# Plan half of the free-space install: checks, free-space analysis, and the
+# install confirm. Sets the globals write_free_space_config needs. Returns 1
+# to fall back to the install-mode picker.
+run_partition_decide() {
+  step "$(t bitlocker.checking "$disk")"
+  local bl_part
+  bl_part=$(detect_bitlocker || true)
+  if [[ -n "$bl_part" ]]; then
+    say --foreground 1 "$(t bitlocker.found "$bl_part")"
+    say "$(t bitlocker.hint)"
+    say "$(t bitlocker.suspend)"
+    echo
+    # Back to the mode picker rather than out of the installer: the free-space
+    # install is the default on a disk with partitions, so Enter lands here.
+    gum confirm --affirmative "$(t common.back)" --negative "$(t bitlocker.quit)" "$(t space.prompt)" ||
+      abort "$(t bitlocker.abort)"
+    return 1
+  fi
+
+  # Omarchy always creates a boot partition of its own in free space: the
+  # typical 100-260MiB Windows ESP is far too small for our Unified Kernel
+  # Images, which an encrypted install boots from. Where the runtime boots
+  # that way, the orchestrator turns it into an XBOOTLDR partition and puts
+  # only systemd-boot and loader.conf on Windows' ESP, which systemd-boot then
+  # lists Windows from (free_space.boot_beside_windows); otherwise it stays an
+  # ESP of its own that Limine boots from.
+  step "$(t esp.checking "$disk")"
+  local detected_win_esp
+  detected_win_esp=$(detect_windows_esp || true)
+
+  step "$(t space.analyzing "$disk")"
+  partprobe "$disk" 2>/dev/null || true
+  settle_devices "$disk"
+
+  # An unlabeled disk has no partition table for parted to scan, so we
+  # synthesize a whole-disk free region and mklabel gpt before mkpart.
+  local FREE_SPACE_INFO pt_type disk_size_b
+  needs_mklabel=false
+  pt_type=$(partition_table_type "$disk")
+  if [[ -z "$pt_type" ]]; then
+    disk_size_b=$(lsblk -bdno SIZE "$disk" 2>/dev/null)
+    if [[ -n "$disk_size_b" && "$disk_size_b" -gt 0 ]]; then
+      local _mib=$((1024 * 1024))
+      local _start=$_mib
+      local _end=$(( (disk_size_b - _mib) / _mib * _mib ))
+      FREE_SPACE_INFO="$_start $_end $((_end - _start))"
+      needs_mklabel=true
+    fi
+  else
+    FREE_SPACE_INFO=$(largest_free_region "$disk")
+  fi
+
+  if [[ -z "$FREE_SPACE_INFO" ]]; then
+    not_enough_space 0
+    return $?
+  fi
+
+  local FREE_START_B FREE_END_B FREE_SIZE_B
+  read -r FREE_START_B FREE_END_B FREE_SIZE_B <<<"$FREE_SPACE_INFO"
+
+  local mib=$((1024 * 1024)) gib=$((1024 * 1024 * 1024))
+  local ALIGN=$mib
+  local EFI_SIZE_B=$((2 * gib))
+  local MIN_INSTALL_B=$((32 * gib))    # Minimum total Omarchy allocation
+
+  EFI_START_B=$(( (FREE_START_B + ALIGN - 1) / ALIGN * ALIGN ))
+  EFI_END_B=$((EFI_START_B + EFI_SIZE_B))
+  ROOT_START_B=$(( (EFI_END_B + 1 + ALIGN - 1) / ALIGN * ALIGN ))
+  ROOT_END_B=$((FREE_END_B / ALIGN * ALIGN))
+
+  if (( ROOT_END_B <= ROOT_START_B )); then
+    not_enough_space "$FREE_SIZE_B"
+    return $?
+  fi
+
+  local INSTALL_MAX_B=$((ROOT_END_B - EFI_START_B))
+
+  if (( INSTALL_MAX_B < MIN_INSTALL_B )); then
+    not_enough_space "$INSTALL_MAX_B"
+    return $?
+  fi
+
+  local free_space_heading
+  free_space_heading="$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")"
+  if [[ -n "$detected_win_esp" ]]; then
+    free_space_heading+=$'\n\n'"$(t esp.windows "$detected_win_esp")"$'\n'"$(t esp.shared)"$'\n'"$(t esp.otherwise)"
+  else
+    free_space_heading+=$'\n\n'"$(t esp.new)"
+  fi
+
+  confirm_install \
+    "$free_space_heading" \
+    "$(t freeSpace.prompt "$disk")" || return 1
+
+  kernel_choice=$(detect_kernel)
+
+}
+
+# Emit the pre-mounted (protected) install configuration carrying the
+# free-space partition plan. The orchestrator verifies the install medium,
+# validates the plan, and executes partitioning, LUKS, formatting, and mounts
+# under the install dashboard, matching full-disk sequencing and timing.
+write_free_space_config() {
+  if [[ "${1:-}" == "dry" ]]; then
+    $needs_mklabel && say "[dry] would initialize GPT on $disk"
+    say "[dry] would create an EFI partition and a root partition in the free region"
+    say "[dry] partition numbers are assigned by parted at creation, then read back"
+    say "[dry] kernel=$kernel_choice"
+  fi
+
+  # enable_fallback writes the loader to EFI/BOOT/BOOTX64.EFI as well as
+  # EFI/limine. That path is only ever claimed on the Omarchy ESP, which
+  # the orchestrator creates, wipefs's and mkfs.fat's in free space; the
+  # Windows ESP is never mounted here. Firmware that drops or ignores the
+  # "Limine" NVRAM entry (some AMI/MSI boards) still finds the install
+  # through the removable-media path, which is the only route left when a
+  # boot variable does not survive.
+  cat <<-_EOF_ >user_configuration.json
+{
+    "app_config": null,
+    "archinstall-language": "English",
+    "auth_config": {},
+    "audio_config": { "audio": "pipewire" },
+    "bootloader_config": { "bootloader": "Limine", "uki": false, "removable": false },
+    "custom_commands": [],
+    "omarchy_install": {
+        "input_method": "${keyboard_input_method:-none}",
+        "input_xkb_layout": "${keyboard_xkb_layout:-}",
+        "language": "$language",
+        "mode": "protected",
+        "target_mount": "/mnt",
+        "boot": {
+            "esp_mount": "/boot",
+            "esp_path": "/EFI/limine",
+            "efi_binary": "$limine_efi_binary",
+            "enable_fallback": true
+        },
+        "storage": {
+            "esp_device": null,
+            "root_device": null,
+            "root_mapper": null,
+            "luks_uuid": null,
+            "kernel": "$kernel_choice"
+        },
+        "free_space_plan": {
+            "disk": "$disk",
+            "needs_mklabel": $needs_mklabel,
+            "efi_start_b": $EFI_START_B,
+            "efi_end_b": $EFI_END_B,
+            "root_start_b": $ROOT_START_B,
+            "root_end_b": $ROOT_END_B
+        }
+    },
+    "disk_config": {
+        "config_type": "pre_mounted_config",
+        "mountpoint": "/mnt"
+    },
+    "hostname": "$hostname",
+    "kernels": [ "$kernel_choice" ],
+    "network_config": { "type": "iso" },
+    "ntp": true,
+    "parallel_downloads": 8,
+    "script": null,
+    "services": [],
+    "swap": true,
+    "timezone": "$timezone",
+    "locale_config": {
+        "kb_layout": "$keyboard",
+        "sys_enc": "UTF-8",
+        "sys_lang": "en_US.UTF-8"
+    },
+    "mirror_config": {
+        "custom_repositories": [],
+        "custom_servers": [
+$archinstall_custom_servers
+        ],
+        "mirror_regions": {},
+        "optional_repositories": []
+    },
+    "packages": [
+        "base-devel",
+        "git",
+        "omarchy-keyring",
+        "$OMARCHY_SETTINGS_PACKAGE",
+        "$OMARCHY_RUNTIME_PACKAGE"
+    ],
+    "profile_config": {
+        "gfx_driver": null,
+        "greeter": null,
+        "profile": {}
+    },
+    "version": "3.0.9"
+}
+_EOF_
+}
+
+disk_form() {
+  # Don't offer the install media as an option (Arch ISO mounts it here)
+  local boot_source
+  local exclude_disk
+  boot_source=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+  exclude_disk=$(get_root_disk "$boot_source")
+
+  # Installable disks, internal ones first, without the boot device
+  local available_disks
+  available_disks=$(install_disk_candidates "$exclude_disk")
+  [[ -n $available_disks ]] || abort "$(t disk.none)"
+
+  # One disk is no choice: go on to what to do with it, which names the disk.
+  # Counted on every call, as a disk plugged in since changes it.
+  only_disk=false
+  if [[ -n $available_disks && $available_disks != *$'\n'* ]]; then
+    disk=$available_disks
+    only_disk=true
+    return 0
+  fi
+
+  step "$(t disk.intro)"
+
+  # Get available disks and format them with info
+  local disk_options=""
+  while IFS= read -r device; do
+    if [[ -n "$device" ]]; then
+      disk_info=$(get_disk_info "$device")
+      disk_options="$disk_options$disk_info"$'\n'
+    fi
+  done <<<"$available_disks"
+
+  # Esc asks again: the account screens before this one are confirmed and
+  # left behind. Ctrl+C still ends the install.
+  local status
+  while true; do
+    selected_display=$(echo "$disk_options" | gum choose --header "$(t disk.header)") && break || status=$?
+    ((status == OMARCHY_FORM_BACK)) || abort
+  done
+  disk=$(echo "$selected_display" | awk '{print $1}')
+}
+
+# After a partition table changed: wait until udev has handled what the kernel
+# reported, which is when the device nodes and their properties are current.
+# The fixed sleeps that stood here (1-2 s each) waited longer than that on
+# every machine and not long enough on a slow one.
+settle_devices() {
+  settle_disk_devices "${1:-}" 10
+}
+
+# STEP 4: INSTALL MODE
+
+open_partition_tool() {
+  step "$(t tool.title "$disk")"
+  say "$(t tool.hint)"
+  say --foreground 8 "$(t tool.warning)"
+  say --foreground 8 "$(t tool.tip)"
+  echo
+  gum confirm --affirmative "$(t tool.open)" --negative "$(t common.back)" "$(t tool.prompt "$disk")" || return 0
+
+  clear
+  cfdisk "$disk" || true
+  partprobe "$disk" 2>/dev/null || true
+  sync
+  settle_devices "$disk"
+}
+
+# If the disk has no partition table or no unallocated free space, the only
+# viable paths write the whole disk, so the free-space mode is not offered.
+requires_full_disk_install() {
+  local pt_type
+  pt_type=$(partition_table_type "$disk")
+
+  # a) No partition table: disk is empty
+  [[ -z "$pt_type" ]] && return 0
+
+  # b) No usable free space
+  [[ -z $(largest_free_region "$disk") ]]
+}
+
+# Returns gum's status: OMARCHY_FORM_BACK for Esc, OMARCHY_FORM_SIGNAL for
+# Ctrl+C.
+install_mode_form() {
+  local free_space_offered=false other_disk_offered=true choice choices=()
+
+  # The free-space/protected path registers an EFI boot entry and is UEFI-only.
+  # Full-disk installs still support BIOS through the orchestrator's BIOS branch.
+  if [[ -d /sys/firmware/efi ]] && ! $full_disk_only; then
+    free_space_offered=true
+  fi
+  $only_disk && other_disk_offered=false
+  local -A labels=([full_disk]="$(t mode.fullDisk)" [free_space]="$(t mode.freeSpace)" [other_disk]="$(t mode.otherDisk)")
+  while read -r choice; do
+    choices+=("${labels[$choice]}"$'\t'"$choice")
+  done < <(install_mode_choices "$free_space_offered" "$other_disk_offered")
+
+  # A single choice is no choice: the overwrite confirmation names the disk.
+  install_mode_asked=false
+  if (( ${#choices[@]} == 1 )); then
+    install_mode=${choices[0]#*$'\t'}
+    return 0
+  fi
+  install_mode_asked=true
+
+  step "$(t mode.intro)"
+  install_mode=$(gum choose --label-delimiter $'\t' --header "$(t mode.header "$disk")" "${choices[@]}")
+}
+
+confirm_disk_overwrite() {
+  local disk_details probe_script probe_out part systems warning_heading="" warning_detail=""
+
+  if ! $only_disk; then
+    probe_script="${SHARED_ESP_PROBE:-/usr/share/omarchy-iso/shared-esp.py}"
+    [[ -r $probe_script ]] ||
+      probe_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/omarchy-iso/shared-esp.py"
+
+    if probe_out=$(python3 "$probe_script" "$disk" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"); then
+      if [[ -n $probe_out ]]; then
+        IFS=$'\t' read -r part systems <<<"$probe_out"
+        warning_heading=$(t sharedEsp.found "$part" "$systems")
+        warning_detail=$(t sharedEsp.consequence)
+      fi
+    else
+      warning_heading=$(t sharedEsp.unreadable "$disk")
+      warning_detail=$(t sharedEsp.consequence)
+    fi
+  fi
+
+  # The disk as the disk list describes it (size, model, partitions), which a
+  # machine with one disk now reaches without seeing that list. It is what the
+  # confirmation names.
+  disk_details=$(get_disk_info "$disk")
+  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice "$warning_heading" "$warning_detail"
+}
+
+# Beararchy: disk encryption is a choice, not a mandate. An encrypted install
+# keeps upstream's flow, where the LUKS prompt is the auth boundary and the
+# greeter signs in by itself. An unencrypted install skips LUKS entirely and
+# asks whether the login screen should sign the user in automatically instead.
+# Returns gum's status: OMARCHY_FORM_BACK for Esc, OMARCHY_FORM_SIGNAL for
+# Ctrl+C, 0 once both answers are set.
+encryption_form() {
+  if [[ -n $preset_encrypt ]]; then
+    [[ $preset_encrypt == yes ]] && encrypt_disk=true || encrypt_disk=false
+  else
+    step "$(t encrypt.intro)"
+    local choice
+    choice=$(gum choose --label-delimiter $'\t' --header "$(t encrypt.header)" \
+      "$(t encrypt.off)"$'\t'"false" "$(t encrypt.on)"$'\t'"true") || return $?
+    encrypt_disk=$choice
+  fi
+
+  if $encrypt_disk; then
+    return 0
+  fi
+
+  if [[ -n $preset_autologin ]]; then
+    [[ $preset_autologin == yes ]] && autologin=true || autologin=false
+  else
+    step "$(t login.intro)"
+    local choice
+    choice=$(gum choose --label-delimiter $'\t' --header "$(t login.header)" \
+      "$(t login.off)"$'\t'"false" "$(t login.on)"$'\t'"true") || return $?
+    autologin=$choice
+  fi
+}
+
+# Decide what and how to install: sets install_target (full_disk|free_space).
+# Nothing is written to disk yet — the configurator
+# only emits user_configuration.json for the orchestrator. (Deferred
+# provisioning never reaches here; it is always a full-disk install.)
+select_installation() {
+  local full_disk_only status
+
+  while true; do
+    if requires_full_disk_install; then
+      full_disk_only=true
+    else
+      full_disk_only=false
+    fi
+
+    # With no free-space option to offer, a full-disk install is the only
+    # mode, so skip the picker and go straight to the overwrite confirm.
+    if $full_disk_only; then
+      install_mode="full_disk"
+      install_mode_asked=false
+    else
+      # Esc goes back to the disk list, as "Choose a different disk" does. Ctrl+C
+      # still ends the install.
+      install_mode_form && status=0 || status=$?
+      if ((status != 0)); then
+        ((status == OMARCHY_FORM_BACK)) || abort
+        install_mode="other_disk"
+      fi
+    fi
+
+    case "$install_mode" in
+      full_disk)
+        if confirm_disk_overwrite; then
+          encryption_form
+          status=$?
+          if ((status == 0)); then
+            install_target="full_disk"
+            return 0
+          fi
+          # Esc from the encryption form goes back the same way declining
+          # the overwrite does: to the mode picker, or the disk list.
+          ((status == OMARCHY_FORM_BACK)) || abort
+        fi
+        # When the picker was skipped, declining the overwrite means the user
+        # wants a different disk; with only the one disk, there is nothing
+        # left to choose, and the installer ends.
+        if ! $install_mode_asked; then
+          $only_disk && abort
+          disk_form
+        fi
+        ;;
+      free_space)
+        if run_partition_decide; then
+          # Free-space installs install into a pre-made layout the
+          # orchestrator unlocks through omarchy_install.storage.luks_uuid;
+          # they stay encrypted.
+          encrypt_disk=true
+          install_target="free_space"
+          return 0
+        fi
+        ;;
+      other_disk)
+        disk_form
+        ;;
+    esac
+  done
+}
+
+# STEP 1: KEYBOARD (Ctrl+C here arms deferred provisioning and jumps to disk selection)
+
+defer_provisioning=false
+install_target="full_disk"
+only_disk=false
+oem_install=false
+encrypt_disk=false
+autologin=false
+if [[ ${1:-} == "--oem" ]]; then
+  [[ -f /usr/share/omarchy-iso/oem-install ]] || { echo "OEM install requires an OEM ISO" >&2; exit 1; }
+  oem_install=true
+  defer_provisioning=true
+fi
+
+# Carry on from where the run before a kmscon relaunch left off.
+resume_stage=""
+if answers=$(kmscon_take_answers); then
+  eval "$answers"
+  unset answers
+  i18n_load "$language"
+  set_form_language
+fi
+
+if [[ -z $resume_stage ]]; then
+  # Let the live VT reach its settled width before the first screen so the logo
+  # isn't measured against the transient 80-column boot console. kmscon's
+  # grid is settled from its first frame, and waiting would only hold an empty
+  # screen up before the welcome.
+  [[ ${OMARCHY_KMSCON:-} == 1 ]] || wait_for_stable_terminal
+  i18n_console_font "$(tty 2>/dev/null)"
+
+  # A preset language greets in that language.
+  i18n_load "$language"
+
+  if ! $oem_install; then
+    greeter
+    while [[ $greeter_choice == "try" ]]; do
+      start_try
+      greeter
+    done
+    language_form
+  fi
+
+  $defer_provisioning || keyboard_form
+fi
+
+# Normal install: keyboard (loaded above, so the LUKS passphrase is typed under
+# the right layout) → user → disk → install mode. The user step can unwind to
+# the language screen and arm deferral there, hence the second check.
+if ! $defer_provisioning; then
+  user_step
+fi
+
+if $defer_provisioning; then
+  # Deferred provisioning: no user setup, and the keyboard is deferred to the machine's first
+  # boot. A defined default keymap so it boots before then; the owner picks
+  # their real layout in the OOBE, which re-keys the console and rebuilds
+  # the initramfs so the LUKS prompt matches.
+  keyboard="us"
+  keyboard_input_method="none"
+  keyboard_xkb_layout=""
+  username=""
+  password=""
+  password_hash=""
+  # Neutral defaults for the install, or the preset's timezone; the owner
+  # overwrites both in the first-boot OOBE (omarchy-provision-owner), which
+  # opens in the preset language.
+  hostname="omarchy"
+  timezone=${preset_timezone:-UTC}
+
+  # Jump straight to disk selection + overwrite confirmation. Deferred
+  # provisioning is always a full-disk install.
+  if $oem_install; then
+    disk=$(python3 /usr/share/omarchy-iso/oem-disk.py) || exit 1
+    clear_logo
+    say "OEM install: preparing $disk for another owner"
+    stage_qualcomm_firmware
+  else
+    disk_form
+    stage_qualcomm_firmware
+    until confirm_disk_overwrite; do
+      $only_disk && abort
+      disk_form
+    done
+  fi
+  # Deferred and OEM installs skip the encryption form and stay encrypted: the
+  # first-boot OOBE re-keys this LUKS volume to the owner's password.
+  encrypt_disk=true
+  install_target="full_disk"
+else
+  disk_form
+  stage_qualcomm_firmware
+  select_installation
+fi
+
+[[ ${1:-} == "dry" ]] && clear
+
+write_user_files
+
+if [[ $install_target == "free_space" ]]; then
+  write_free_space_config "$@"
+
+  if [[ ${1:-} == "dry" ]]; then
+    print_dry_run_files
+  fi
+  exit 0
+fi
+
+# Setup partition layout
+disk_size=$(lsblk -bdno SIZE "$disk")
+mib=$((1024 * 1024))
+gib=$((mib * 1024))
+disk_size_in_mib=$((disk_size / mib * mib)) # Rounds to nearest MiB
+
+gpt_backup_reserve=$((mib))
+boot_partition_start=$((mib))
+boot_partition_size=$((2 * gib))
+
+main_partition_start=$((boot_partition_size + boot_partition_start))
+main_partition_size=$((disk_size_in_mib - main_partition_start - gpt_backup_reserve))
+
+kernel_choice=$(detect_kernel)
+
+# Deferred-provisioning installs carry no password: the orchestrator generates a throwaway
+# LUKS passphrase and stages it for the first-boot re-key. An unencrypted install
+# carries no disk_encryption block at all, and archinstall formats the root plainly.
+disk_encryption_config=""
+if $encrypt_disk; then
+  if $defer_provisioning; then
+    encryption_password_line=""
+  else
+    encryption_password_line=",
+            \"encryption_password\": $(echo -n "$password" | jq -Rsa)"
+  fi
+  disk_encryption_config=$(cat <<-_EOF_
+,
+        "disk_encryption": {
+            "encryption_type": "luks",
+            "lvm_volumes": [],
+            "iter_time": 2000,
+            "partitions": [ "8c2c2b92-1070-455d-b76a-56263bab24aa" ]$encryption_password_line
+        }
+_EOF_
+)
+fi
+
+cat <<-_EOF_ >user_configuration.json
+{
+    "app_config": null,
+    "archinstall-language": "English",
+    "auth_config": {},
+    "audio_config": { "audio": "pipewire" },
+    "bootloader_config": { "bootloader": "Limine", "uki": false, "removable": false },
+    "custom_commands": [],
+    "omarchy_install": {
+        "input_method": "${keyboard_input_method:-none}",
+        "input_xkb_layout": "${keyboard_xkb_layout:-}",
+        "language": "$language",
+        "autologin": $autologin,
+        "mode": "full_disk",
+        "defer_provisioning": $defer_provisioning,
+        "target_mount": "/mnt",
+        "boot": {
+            "esp_mount": "/boot",
+            "esp_path": "/EFI/limine",
+            "efi_binary": "$limine_efi_binary",
+            "enable_fallback": true
+        },
+        "storage": {
+            "kernel": "$kernel_choice"
+        }
+    },
+    "disk_config": {
+        "config_type": "default_layout",
+        "device_modifications": [
+            {
+                "device": "$disk",
+                "partitions": [
+                    {
+                        "btrfs": [],
+                        "dev_path": null,
+                        "flags": [ "boot", "esp" ],
+                        "fs_type": "fat32",
+                        "mount_options": [],
+                        "mountpoint": "/boot",
+                        "obj_id": "ea21d3f2-82bb-49cc-ab5d-6f81ae94e18d",
+                        "size": {
+                            "sector_size": { "unit": "B", "value": 512 },
+                            "unit": "B",
+                            "value": $boot_partition_size
+                        },
+                        "start": {
+                            "sector_size": { "unit": "B", "value": 512 },
+                            "unit": "B",
+                            "value": $boot_partition_start
+                        },
+                        "status": "create",
+                        "type": "primary"
+                    },
+                    {
+                        "btrfs": [
+                            { "mountpoint": "/", "name": "@" },
+                            { "mountpoint": "/home", "name": "@home" },
+                            { "mountpoint": "/var/log", "name": "@log" },
+                            { "mountpoint": "/var/cache/pacman/pkg", "name": "@pkg" }
+                        ],
+                        "dev_path": null,
+                        "flags": [],
+                        "fs_type": "btrfs",
+                        "mount_options": [ "noatime", "compress=zstd:1" ],
+                        "mountpoint": null,
+                        "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
+                        "size": {
+                            "sector_size": { "unit": "B", "value": 512 },
+                            "unit": "B",
+                            "value": $main_partition_size
+                        },
+                        "start": {
+                            "sector_size": { "unit": "B", "value": 512 },
+                            "unit": "B",
+                            "value": $main_partition_start
+                        },
+                        "status": "create",
+                        "type": "primary"
+                    }
+                ],
+                "wipe": true
+            }
+        ]$disk_encryption_config
+    },
+    "hostname": "$hostname",
+    "kernels": [ "$kernel_choice" ],
+    "network_config": { "type": "iso" },
+    "ntp": true,
+    "parallel_downloads": 8,
+    "script": null,
+    "services": [],
+    "swap": true,
+    "timezone": "$timezone",
+    "locale_config": {
+        "kb_layout": "$keyboard",
+        "sys_enc": "UTF-8",
+        "sys_lang": "en_US.UTF-8"
+    },
+    "mirror_config": {
+        "custom_repositories": [],
+        "custom_servers": [
+$archinstall_custom_servers
+        ],
+        "mirror_regions": {},
+        "optional_repositories": []
+    },
+    "packages": [
+        "base-devel",
+        "git",
+        "omarchy-keyring",
+        "$OMARCHY_SETTINGS_PACKAGE",
+        "$OMARCHY_RUNTIME_PACKAGE"
+    ],
+    "profile_config": {
+        "gfx_driver": null,
+        "greeter": null,
+        "profile": {}
+    },
+    "version": "3.0.9"
+}
+_EOF_
+
+if [[ ${1:-} == "dry" ]]; then
+  print_dry_run_files
+fi
