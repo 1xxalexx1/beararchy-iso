@@ -2,7 +2,7 @@
 
 [![Nightly ISO Build](https://github.com/1xxalexx1/beararchy-iso/actions/workflows/nightly-build.yml/badge.svg?branch=quattro)](https://github.com/1xxalexx1/beararchy-iso/actions/workflows/nightly-build.yml?query=branch%3Aquattro)
 
-Beararchy is a fork of [omacom/omarchy-iso](https://github.com/omacom/omarchy-iso) (branch `quattro`). The installer and the Omarchy system it installs are upstream's work.
+Beararchy is a fork of [omacom/omarchy-iso](https://github.com/omacom/omarchy-iso) (branch `quattro`). The installer and the Omarchy system it installs are upstream's work. This ISO installs stock Omarchy; to get Beararchy, switch the installed system with `omarchy-channel-set dev` (see [beararchy/docs/install.md](https://github.com/1xxalexx1/beararchy/blob/main/docs/install.md)).
 
 The Omarchy ISO is the supported way to install Omarchy on x86_64 and non-Apple aarch64 machines (Apple Silicon Macs install from macOS instead). It boots into the Omarchy Configurator to install a pre-built Arch Linux + Omarchy system, or — on x86_64 — lets you **Just try** Omarchy live without touching any drive.
 
