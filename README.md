@@ -61,6 +61,15 @@ Run `./bin/omarchy-iso-make` to build into `./release`. By default it installs `
 ./bin/omarchy-iso-make --local-source ../omarchy-installer ../omarchy-pkgs
 ```
 
+To build an ISO that carries the Beararchy runtime (checked in a VM: installs in under a minute, boots to the desktop, and its first login applies the Beararchy setup):
+
+```bash
+git clone --depth 1 https://github.com/omacom/omarchy-pkgs.git ../omarchy-pkgs
+./bin/omarchy-iso-make --fast --dev --no-boot-offer --local-source ../beararchy ../omarchy-pkgs
+```
+
+The package recipe in `omarchy-pkgs` is upstream's and does not ship Beararchy's `bear/` and `profiles/` directories; the first-login setup clones them to `~/.local/share/beararchy` when the packaged runtime lacks them.
+
 Despite the folder name, the first argument is the Omarchy runtime checkout (commands, configs, themes, shell, migrations); the installer itself lives in this repository.
 
 ### Preset ISOs
