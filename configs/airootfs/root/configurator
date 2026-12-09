@@ -555,7 +555,7 @@ keyboard_form() {
     step "$(t keyboard.intro)"
     if ! i18n_translated "$language"; then
       # English on purpose: there is no catalog for this language to say it in.
-      say --foreground 8 "The installer stays in English. Omarchy will be in $(language_label "$language") once installed."
+      say --foreground 8 "The installer stays in English. Beararchy will be in $(language_label "$language") once installed."
       echo
     fi
 
@@ -1387,6 +1387,32 @@ confirm_disk_overwrite() {
   confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice "$warning_heading" "$warning_detail"
 }
 
+# Beararchy: a stick booted in legacy BIOS mode cannot offer a free-space install,
+# and a machine that already runs a UEFI system usually only got here because
+# the firmware lists the stick twice. Say so before the disk is touched, once
+# per disk, so nobody finds out from the missing option after the fact.
+# Returns 0 to carry on in BIOS mode, 1 to stop.
+legacy_boot_notice() {
+  [[ -d /sys/firmware/efi ]] && return 0
+  # Nothing on the disk to protect: a BIOS install is no loss.
+  [[ -n $(partition_table_type "$disk") ]] || return 0
+  [[ -n $(lsblk -nro NAME "$disk" 2>/dev/null | sed 1d) ]] || return 0
+
+  local status
+  clear_logo
+  echo
+  say --foreground 1 "$(t bios.heading)"
+  say "$(t bios.detail)"
+  echo
+  gum confirm --default=false --affirmative "$(t bios.continue)" --negative "$(t bios.stop)" "$(t bios.prompt "$disk")"
+  status=$?
+  case $status in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) abort ;;
+  esac
+}
+
 # Beararchy: disk encryption is a choice, not a mandate. An encrypted install
 # keeps upstream's flow, where the LUKS prompt is the auth boundary and the
 # greeter signs in by itself. An unencrypted install skips LUKS entirely and
@@ -1424,9 +1450,17 @@ encryption_form() {
 # only emits user_configuration.json for the orchestrator. (Deferred
 # provisioning never reaches here; it is always a full-disk install.)
 select_installation() {
-  local full_disk_only status
+  local full_disk_only status legacy_noticed_disk=""
 
   while true; do
+    if [[ $legacy_noticed_disk != "$disk" ]]; then
+      legacy_noticed_disk=$disk
+      if ! legacy_boot_notice; then
+        gum style --padding "0 0 0 ${PADDING_LEFT:-0}" "$(t bios.stopped)"
+        exit 1
+      fi
+    fi
+
     if requires_full_disk_install; then
       full_disk_only=true
     else

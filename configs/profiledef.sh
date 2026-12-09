@@ -6,7 +6,7 @@ iso_name="omarchy"
 [[ -n ${OMARCHY_PRESET:-} ]] && iso_name="$iso_name-$OMARCHY_PRESET"
 iso_label="OMARCHY_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y%m)"
 iso_publisher="Omarchy <https://omarchy.org>"
-iso_application="Omarchy Installer"
+iso_application="Beararchy Installer"
 iso_version="$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y.%m.%d)"
 install_dir="arch"
 buildmodes=('iso')
