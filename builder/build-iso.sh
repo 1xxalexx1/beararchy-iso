@@ -250,6 +250,9 @@ else
   mkarchiso_command=/tmp/mkarchiso-x86_64
   cp "$(command -v mkarchiso)" "$mkarchiso_command"
   patch --batch --forward --fuzz=0 "$mkarchiso_command" </builder/archiso-valid-gpt.patch
+  # And a FAT32 ESP: GRUB alone made a 23 MiB FAT16 one
+  # (builder/archiso-fat32-esp.patch says why).
+  patch --batch --forward --fuzz=0 "$mkarchiso_command" </builder/archiso-fat32-esp.patch
   chmod 0755 "$mkarchiso_command"
 fi
 

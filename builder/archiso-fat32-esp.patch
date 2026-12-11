@@ -1,0 +1,19 @@
+--- mkarchiso
++++ mkarchiso
+@@ -538,9 +538,14 @@
+ 
+     # Use FAT32 as early as possible. mkfs.fat selects FAT32 if the size ≥ 512 MiB, but a FAT32 file system can already
+     # be created at 36 MiB size (assuming 512 byte logical sector size).
+-    if (( imgsize_kib >= 36864 )); then
+-        mkfs_fat_opts+=(-F 32)
++    # Omarchy: always FAT32, never less than that 36 MiB. The ESP of an image with only GRUB in it came out at 23 MiB
++    # and FAT16. The UEFI specification asks for FAT32 on the ESP of a fixed disk, FAT12 and FAT16 only on removable
++    # media, and a USB stick a firmware lists as a fixed disk is then an ESP it may refuse to read
++    # (builder/iso-boot-esp.md).
++    if (( imgsize_kib < 36864 )); then
++        imgsize_kib=36864
+     fi
++    mkfs_fat_opts+=(-F 32)
+ 
+     # The FAT image must be created with mkfs.fat not mformat, as some systems have issues with mformat made images:
+     # https://lists.gnu.org/archive/html/grub-devel/2019-04/msg00099.html
